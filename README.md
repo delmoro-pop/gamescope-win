@@ -33,3 +33,14 @@ winscope.exe --profile entrada -F cas -S fit --sharpness 5 --demo
 
 # Abrir um jogo diretamente
 winscope.exe --profile media -w 1280 -h 720 -W 1920 -H 1080 -r 60 -F fsr -f -- "C:\Jogos\MeuJogo.exe"
+
+Atalhos dentro do winscope.exe
+F2: Alternar Demo 3D / Captura de tela
+F3: Nitidez (0% / 35% / 65% / 100%)
+F4: Zoom (1.0× / 1.5× / 2.0×)
+F5: Trocar monitor
+F6: Trocar upscaler (PIXEL → LINEAR → CAS → SGSR → FSR → NIS)
+F7: Trocar modo de escala (FIT → FILL → INT → STRETCH)
+F11 ou Ctrl+Alt+F: Tela cheia sem borda
+ESC ou Ctrl+Alt+Q: Fechar
+Código do port Windows mantido na branch port/windows-lowend (pasta win/).
