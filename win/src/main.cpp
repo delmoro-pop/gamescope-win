@@ -1,5 +1,5 @@
 // win/src/main.cpp
-// Etapa 2: Janela real D3D11 com loop de frame pacing e FPS no título.
+// Etapa 3: Captura real DXGI + upscale.hlsl + atalhos F2 (fonte), F3 (nitidez), F4 (zoom).
 // Feche pelo botão X, tecla ESC ou atalho global Ctrl+Alt+Q.
 
 #include <windows.h>
@@ -10,6 +10,13 @@ bool InitCompositor(HWND hwnd, uint32_t width, uint32_t height);
 void ResizeCompositor(uint32_t width, uint32_t height);
 void RenderAndPresentFrame(float elapsedSec);
 void ShutdownCompositor();
+void ToggleCaptureMode();
+void CycleSharpness();
+void CycleZoom();
+bool IsUsingCapture();
+bool IsShaderReady();
+float GetSharpness();
+float GetZoom();
 void FramePacerInit();
 void FramePacerWait(double targetFps);
 
@@ -20,9 +27,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_SIZE:
         if (wParam != SIZE_MINIMIZED) {
-            const uint32_t w = LOWORD(lParam);
-            const uint32_t h = HIWORD(lParam);
-            ResizeCompositor(w, h);
+            ResizeCompositor(LOWORD(lParam), HIWORD(lParam));
         }
         return 0;
     case WM_KEYDOWN:
@@ -31,6 +36,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             PostQuitMessage(0);
             return 0;
         }
+        if (wParam == VK_F2) { ToggleCaptureMode(); return 0; }
+        if (wParam == VK_F3) { CycleSharpness(); return 0; }
+        if (wParam == VK_F4) { CycleZoom(); return 0; }
         break;
     case WM_DESTROY:
         g_running = false;
@@ -49,12 +57,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     wc.lpszClassName = L"WinScopeWindowClass";
     RegisterClassExW(&wc);
 
-    // Janela segura (800x450) para validar D3D11/FPS antes do modo fullscreen overlay
-    RECT rc{ 0, 0, 800, 450 };
+    RECT rc{ 0, 0, 960, 540 };
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName,
-        L"winscope — Etapa 2 (D3D11 Flip Discard | ESC ou Ctrl+Alt+Q fecha)",
+        L"winscope — Etapa 3 (F2 Tela/Teste | F3 Nitidez | F4 Zoom | ESC Fecha)",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         rc.right - rc.left, rc.bottom - rc.top,
@@ -62,7 +69,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     );
     if (!hwnd) return 1;
 
-    if (!InitCompositor(hwnd, 800, 450)) {
+    if (!InitCompositor(hwnd, 960, 540)) {
         MessageBoxW(hwnd, L"Falha ao inicializar D3D11.", L"winscope", MB_OK | MB_ICONERROR);
         DestroyWindow(hwnd);
         return 2;
@@ -100,13 +107,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
         const double dtTitle =
             static_cast<double>(now.QuadPart - lastTitle.QuadPart) / static_cast<double>(freq.QuadPart);
-        if (dtTitle >= 0.5) {
+        if (dtTitle >= 0.4) {
             const double fps = static_cast<double>(frames) / dtTitle;
-            wchar_t title[160]{};
+            wchar_t title[200]{};
             swprintf_s(
                 title,
-                L"winscope | %.1f FPS (alvo 60) | D3D11 TEARING | ESC fecha",
-                fps
+                L"winscope | %.1f FPS | %s | Shader: %s | Nitidez: %.0f%% | Zoom: %.1fx | F2/F3/F4",
+                fps,
+                IsUsingCapture() ? L"CAPTURA" : L"TESTE",
+                IsShaderReady() ? L"OK" : L"ERRO",
+                GetSharpness() * 100.0f,
+                GetZoom()
             );
             SetWindowTextW(hwnd, title);
             frames = 0;
