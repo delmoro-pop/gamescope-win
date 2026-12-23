@@ -147,16 +147,163 @@ std::wstring GetShaderPath() {
     return path + L"upscale.hlsl";
 }
 
+const char kEmbeddedHlsl[] = R"HLSL(
+struct PSInput {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+cbuffer ScaleConstants : register(b0) {
+    float2 texelSize;
+    float  sharpness;
+    float  filterMode;
+    float2 uvOffset;
+    float2 uvScale;
+    float2 demoRes;
+    float  time;
+    float  _pad0;
+};
+
+Texture2D    srcTex : register(t0);
+SamplerState mainSampler : register(s0);
+
+PSInput VSMain(uint id : SV_VertexID) {
+    PSInput o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float4 PSMain(PSInput input) : SV_TARGET {
+    float2 uv = uvOffset + input.uv * uvScale;
+    float3 c = srcTex.SampleLevel(mainSampler, uv, 0).rgb;
+    if (filterMode < 1.5) return float4(c, 1.0);
+
+    float3 n = srcTex.SampleLevel(mainSampler, uv + float2(0.0, -texelSize.y), 0).rgb;
+    float3 s = srcTex.SampleLevel(mainSampler, uv + float2(0.0,  texelSize.y), 0).rgb;
+    float3 w = srcTex.SampleLevel(mainSampler, uv + float2(-texelSize.x, 0.0), 0).rgb;
+    float3 e = srcTex.SampleLevel(mainSampler, uv + float2( texelSize.x, 0.0), 0).rgb;
+
+    if (filterMode > 2.5 && filterMode < 3.5) {
+        float lc = dot(c, float3(0.299, 0.587, 0.114));
+        float ln = dot(n, float3(0.299, 0.587, 0.114));
+        float ls = dot(s, float3(0.299, 0.587, 0.114));
+        float lw = dot(w, float3(0.299, 0.587, 0.114));
+        float le = dot(e, float3(0.299, 0.587, 0.114));
+        float edge = (4.0 * lc - (ln + ls + lw + le));
+        return float4(saturate(c + edge * (0.45 * sharpness)), 1.0);
+    }
+
+    float3 mn = min(c, min(min(n, s), min(w, e)));
+    float3 mx = max(c, max(max(n, s), max(w, e)));
+    float peak = (filterMode > 4.5) ? 0.24 : (filterMode > 3.5) ? 0.21 : 0.16;
+    float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+    float3 weight = -amp * lerp(0.0, peak, sharpness);
+    float3 outColor = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+    return float4(saturate(outColor), 1.0);
+}
+
+float3x3 RotYX(float ay, float ax) {
+    float cy = cos(ay), sy = sin(ay);
+    float cx = cos(ax), sx = sin(ax);
+    return mul(
+        float3x3(1, 0, 0,  0, cx, -sx,  0, sx, cx),
+        float3x3(cy, 0, sy,  0, 1, 0,  -sy, 0, cy)
+    );
+}
+
+float sdBox(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float mapDemo(float3 p) {
+    float3 q = mul(RotYX(time * 0.85, time * 0.52), p);
+    return sdBox(q, float3(0.72, 0.72, 0.72)) - 0.05;
+}
+
+float3 calcNormal(float3 p) {
+    float2 e = float2(0.0025, -0.0025);
+    return normalize(
+        e.xyy * mapDemo(p + e.xyy) +
+        e.yyx * mapDemo(p + e.yyx) +
+        e.yxy * mapDemo(p + e.yxy) +
+        e.xxx * mapDemo(p + e.xxx)
+    );
+}
+
+float4 PSDemo(PSInput input) : SV_TARGET {
+    float aspect = demoRes.x / max(demoRes.y, 1.0);
+    float2 p = input.uv * 2.0 - 1.0;
+    p.x *= aspect;
+    p.y = -p.y;
+
+    float r = length(p);
+    float ang = atan2(p.y + 1e-5, p.x);
+    float rays = 0.5 + 0.5 * cos(ang * 24.0 + time * 2.5 - r * 10.0);
+    float ring = smoothstep(0.70, 0.58, r) * smoothstep(0.30, 0.42, r);
+    float3 ringCol = lerp(float3(0.18, 0.45, 0.95), float3(0.98, 0.55, 0.16), rays);
+    float3 bg = float3(0.04, 0.06, 0.11) + ringCol * ring * (0.60 + 0.40 * rays);
+
+    float3 ro = float3(0.0, 0.0, 3.0);
+    float3 rd = normalize(float3(p, -1.75));
+    float t = 0.0;
+    bool hit = false;
+    for (int i = 0; i < 40; ++i) {
+        float3 pos = ro + rd * t;
+        float d = mapDemo(pos);
+        if (d < 0.004) { hit = true; break; }
+        t += d;
+        if (t > 6.5) break;
+    }
+
+    if (!hit) return float4(bg, 1.0);
+
+    float3 pos = ro + rd * t;
+    float3 n = calcNormal(pos);
+    float3 ldir = normalize(float3(0.6, 0.75, 0.9));
+    float diff = max(dot(n, ldir), 0.0);
+    float spec = pow(max(dot(reflect(-ldir, n), -rd), 0.0001), 28.0);
+    float3 faceCol = 0.35 + 0.55 * abs(n);
+    float3 col = faceCol * (0.25 + 0.85 * diff) + float3(1.0, 0.95, 0.88) * spec * 0.65;
+    return float4(saturate(col), 1.0);
+}
+)HLSL";
+
+HRESULT CompileShaderEntry(const std::wstring& path, const char* entry, const char* target, ID3DBlob** outBlob, bool allowEmbeddedFallback) {
+    ComPtr<ID3DBlob> err;
+    HRESULT hr = D3DCompileFromFile(
+        path.c_str(), nullptr, nullptr, entry, target,
+        D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, outBlob, &err
+    );
+    if (SUCCEEDED(hr)) return hr;
+
+    if (allowEmbeddedFallback) {
+        err.Reset();
+        hr = D3DCompile(
+            kEmbeddedHlsl, sizeof(kEmbeddedHlsl) - 1, "embedded_upscale.hlsl",
+            nullptr, nullptr, entry, target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL2, 0, outBlob, &err
+        );
+        if (SUCCEEDED(hr)) return hr;
+    }
+
+    if (err && err->GetBufferSize() > 0) {
+        std::string msg(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize());
+        MessageBoxA(nullptr, msg.c_str(), "winscope - Erro ao compilar shader HLSL", MB_OK | MB_ICONERROR);
+    }
+    return hr;
+}
+
 bool LoadUpscaleShader() {
     const std::wstring shaderPath = GetShaderPath();
-    ComPtr<ID3DBlob> vsBlob, psBlob, demoBlob, errBlob;
+    ComPtr<ID3DBlob> vsBlob, psBlob, demoBlob;
 
-    if (FAILED(D3DCompileFromFile(shaderPath.c_str(), nullptr, nullptr,
-            "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob))) {
+    if (FAILED(CompileShaderEntry(shaderPath, "VSMain", "vs_5_0", &vsBlob, true))) {
         return false;
     }
-    if (FAILED(D3DCompileFromFile(shaderPath.c_str(), nullptr, nullptr,
-            "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &errBlob))) {
+    if (FAILED(CompileShaderEntry(shaderPath, "PSMain", "ps_5_0", &psBlob, true))) {
         return false;
     }
     if (FAILED(g_st.device->CreateVertexShader(
@@ -168,9 +315,8 @@ bool LoadUpscaleShader() {
         return false;
     }
 
-    // PSDemo é opcional para compatibilidade com versões antigas do upscale.hlsl
-    if (SUCCEEDED(D3DCompileFromFile(shaderPath.c_str(), nullptr, nullptr,
-            "PSDemo", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &demoBlob, &errBlob))) {
+    // Se upscale.hlsl externo for antigo (sem PSDemo), cai automaticamente para o shader embutido
+    if (SUCCEEDED(CompileShaderEntry(shaderPath, "PSDemo", "ps_5_0", &demoBlob, true))) {
         g_st.device->CreatePixelShader(
             demoBlob->GetBufferPointer(), demoBlob->GetBufferSize(), nullptr, &g_st.psDemo);
     }
@@ -424,32 +570,41 @@ void RenderAndPresentFrame(float elapsedSec) {
         UpdateCaptureFrame();
     }
 
-    // 1) Se estiver no modo DEMO, renderiza o cubo 3D + anel estilo FurMark na resolução interna (-w/-h)
-    if (drawDemo && g_st.shaderReady && g_st.psDemo && g_st.demoRtv) {
+    ID3D11ShaderResourceView* nullSrvPre[1] = { nullptr };
+    g_st.context->PSSetShaderResources(0, 1, nullSrvPre);
+
+    // 1) Se estiver no modo DEMO, renderiza o cubo 3D + anel estilo FurMark na resolucao interna (-w/-h)
+    if (drawDemo && g_st.demoRtv) {
         ID3D11RenderTargetView* demoRtv = g_st.demoRtv.Get();
         g_st.context->OMSetRenderTargets(1, &demoRtv, nullptr);
-        D3D11_VIEWPORT dvp{ 0.0f, 0.0f, static_cast<float>(g_st.inW), static_cast<float>(g_st.inH), 0.0f, 1.0f };
-        g_st.context->RSSetViewports(1, &dvp);
+        if (g_st.shaderReady && g_st.psDemo) {
+            D3D11_VIEWPORT dvp{ 0.0f, 0.0f, static_cast<float>(g_st.inW), static_cast<float>(g_st.inH), 0.0f, 1.0f };
+            g_st.context->RSSetViewports(1, &dvp);
 
-        ScaleConstants dcb{
-            { 1.0f / static_cast<float>(g_st.inW), 1.0f / static_cast<float>(g_st.inH) },
-            g_st.sharpness,
-            static_cast<float>(g_st.filterMode),
-            { 0.0f, 0.0f },
-            { 1.0f, 1.0f },
-            { static_cast<float>(g_st.inW), static_cast<float>(g_st.inH) },
-            elapsedSec,
-            0.0f
-        };
-        g_st.context->UpdateSubresource(g_st.constBuf.Get(), 0, nullptr, &dcb, 0, 0);
-        g_st.context->IASetInputLayout(nullptr);
-        g_st.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        g_st.context->RSSetState(g_st.rastNoCull.Get());
-        g_st.context->VSSetShader(g_st.vs.Get(), nullptr, 0);
-        g_st.context->PSSetShader(g_st.psDemo.Get(), nullptr, 0);
-        ID3D11Buffer* cbs[1] = { g_st.constBuf.Get() };
-        g_st.context->PSSetConstantBuffers(0, 1, cbs);
-        g_st.context->Draw(3, 0);
+            ScaleConstants dcb{
+                { 1.0f / static_cast<float>(g_st.inW), 1.0f / static_cast<float>(g_st.inH) },
+                g_st.sharpness,
+                static_cast<float>(g_st.filterMode),
+                { 0.0f, 0.0f },
+                { 1.0f, 1.0f },
+                { static_cast<float>(g_st.inW), static_cast<float>(g_st.inH) },
+                elapsedSec,
+                0.0f
+            };
+            g_st.context->UpdateSubresource(g_st.constBuf.Get(), 0, nullptr, &dcb, 0, 0);
+            g_st.context->IASetInputLayout(nullptr);
+            g_st.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_st.context->RSSetState(g_st.rastNoCull.Get());
+            g_st.context->VSSetShader(g_st.vs.Get(), nullptr, 0);
+            g_st.context->PSSetShader(g_st.psDemo.Get(), nullptr, 0);
+            ID3D11Buffer* cbs[1] = { g_st.constBuf.Get() };
+            g_st.context->PSSetConstantBuffers(0, 1, cbs);
+            g_st.context->Draw(3, 0);
+        } else {
+            const float pulse = 0.5f + 0.5f * sinf(elapsedSec * 2.5f);
+            const float fallbackCol[4] = { 0.10f + 0.35f * pulse, 0.28f, 0.65f - 0.25f * pulse, 1.0f };
+            g_st.context->ClearRenderTargetView(demoRtv, fallbackCol);
+        }
     }
 
     // 2) Pass final de upscaling para o backbuffer (-W/-H)
