@@ -80,7 +80,8 @@ struct CompositorState {
     UINT outputIndex = 0;
     UINT outputCount = 1;
     bool captureReady = false;
-    bool demoMode = true;
+    bool demoMode = false;
+    ULONGLONG lastRetryMs = 0;
 
     HANDLE frameWaitable = nullptr;
     HANDLE mmcssHandle = nullptr;
@@ -374,7 +375,22 @@ bool InitDesktopCapture(IDXGIAdapter* adapter, UINT index) {
 }
 
 void UpdateCaptureFrame() {
-    if (!g_st.captureReady || !g_st.dupl || g_st.demoMode) return;
+    if (g_st.demoMode) return;
+
+    // Se a captura caiu (ex: troca de monitor/fullscreen) ou ainda nao subiu, tenta reconectar a cada 0.5s
+    if (!g_st.captureReady || !g_st.dupl) {
+        const ULONGLONG now = GetTickCount64();
+        if (g_st.device && now - g_st.lastRetryMs >= 500ULL) {
+            g_st.lastRetryMs = now;
+            ComPtr<IDXGIDevice> dxgiDevice;
+            ComPtr<IDXGIAdapter> adapter;
+            g_st.device.As(&dxgiDevice);
+            if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
+                InitDesktopCapture(adapter.Get(), g_st.outputIndex);
+            }
+        }
+        return;
+    }
 
     DXGI_OUTDUPL_FRAME_INFO info{};
     ComPtr<IDXGIResource> res;
@@ -522,7 +538,7 @@ void CycleZoom() {
     else g_st.zoom = 1.0f;
 }
 
-bool IsDemoMode() { return g_st.demoMode || g_st.capSrv == nullptr; }
+bool IsDemoMode() { return g_st.demoMode; }
 const wchar_t* GetFilterLabel() {
     switch (g_st.filterMode) {
     case 0: return L"PIXEL";
@@ -565,15 +581,17 @@ void RenderAndPresentFrame(float elapsedSec) {
         WaitForSingleObjectEx(g_st.frameWaitable, 100, TRUE);
     }
 
-    const bool drawDemo = g_st.demoMode || !g_st.capSrv;
-    if (!drawDemo) {
+    // Corrige deadlock anterior: sempre tenta capturar o quadro real da tela quando nao estiver em demoMode
+    if (!g_st.demoMode) {
         UpdateCaptureFrame();
     }
+
+    const bool drawDemo = g_st.demoMode;
 
     ID3D11ShaderResourceView* nullSrvPre[1] = { nullptr };
     g_st.context->PSSetShaderResources(0, 1, nullSrvPre);
 
-    // 1) Se estiver no modo DEMO, renderiza o cubo 3D + anel estilo FurMark na resolucao interna (-w/-h)
+    // O modo demo integrado só roda se for explicitamente ativado (o padrao agora eh o winscope-cube.exe separado)
     if (drawDemo && g_st.demoRtv) {
         ID3D11RenderTargetView* demoRtv = g_st.demoRtv.Get();
         g_st.context->OMSetRenderTargets(1, &demoRtv, nullptr);
@@ -601,16 +619,15 @@ void RenderAndPresentFrame(float elapsedSec) {
             g_st.context->PSSetConstantBuffers(0, 1, cbs);
             g_st.context->Draw(3, 0);
         } else {
-            const float pulse = 0.5f + 0.5f * sinf(elapsedSec * 2.5f);
-            const float fallbackCol[4] = { 0.10f + 0.35f * pulse, 0.28f, 0.65f - 0.25f * pulse, 1.0f };
+            const float fallbackCol[4] = { 0.08f, 0.14f, 0.24f, 1.0f };
             g_st.context->ClearRenderTargetView(demoRtv, fallbackCol);
         }
     }
 
-    // 2) Pass final de upscaling para o backbuffer (-W/-H)
+    // Pass final de upscaling para o backbuffer (-W/-H)
     ID3D11RenderTargetView* rtv = g_st.rtv.Get();
     g_st.context->OMSetRenderTargets(1, &rtv, nullptr);
-    const float bg[4] = { 0.04f, 0.05f, 0.08f, 1.0f };
+    const float bg[4] = { 0.05f, 0.07f, 0.10f, 1.0f };
     g_st.context->ClearRenderTargetView(rtv, bg);
 
     ID3D11ShaderResourceView* srv = drawDemo ? g_st.demoSrv.Get() : g_st.capSrv.Get();
