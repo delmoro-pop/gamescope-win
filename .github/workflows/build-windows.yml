@@ -1,5 +1,5 @@
 # .github/workflows/build-windows.yml
-# Compila winscope.exe automaticamente na nuvem (sem instalar Visual Studio no seu PC).
+# Compila winscope.exe e winscope-launcher.exe (com suporte a gamepad) na nuvem.
 
 name: Build Windows (Low-End)
 
@@ -28,14 +28,15 @@ jobs:
       - name: Configurar CMake (Ninja)
         run: cmake -S win -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Compilar winscope.exe
+      - name: Compilar winscope.exe e launcher
         run: cmake --build build-win --config Release
 
-      - name: Publicar executável para download
+      - name: Publicar executáveis e shader para download
         uses: actions/upload-artifact@v4
         with:
           name: winscope-windows-x64
           path: |
             build-win/winscope.exe
+            build-win/winscope-launcher.exe
             build-win/upscale.hlsl
           if-no-files-found: error
