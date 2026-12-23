@@ -1,0 +1,41 @@
+# .github/workflows/build-windows.yml
+# Compila winscope.exe automaticamente na nuvem (sem instalar Visual Studio no seu PC).
+
+name: Build Windows (Low-End)
+
+on:
+  push:
+    branches:
+      - port/windows-lowend
+    paths:
+      - "win/**"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-win:
+    runs-on: windows-latest
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Carregar ambiente MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configurar CMake (Ninja)
+        run: cmake -S win -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compilar winscope.exe
+        run: cmake --build build-win --config Release
+
+      - name: Publicar executável para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: winscope-windows-x64
+          path: |
+            build-win/winscope.exe
+            build-win/upscale.hlsl
+          if-no-files-found: error
