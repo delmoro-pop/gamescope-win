@@ -1,106 +1,35 @@
-## gamescope: the micro-compositor formerly known as steamcompmgr
+# gamescope-win (port Windows leve)
 
-In an embedded session usecase, gamescope does the same thing as steamcompmgr, but with less extra copies and latency:
+Adaptação inspirada no [ValveSoftware/gamescope](https://github.com/ValveSoftware/gamescope), recriada do zero em **C++ / D3D11 / DXGI** na branch [`port/windows-lowend`](../../tree/port/windows-lowend) com foco em **Windows 10/11**, **GPUs de entrada** e uso com **gamepad**.
 
- - It's getting game frames through Wayland by way of Xwayland, so there's no copy within X itself before it gets the frame.
- - It can use DRM/KMS to directly flip game frames to the screen, even when stretching or when notifications are up, removing another copy.
- - When it does need to composite with the GPU, it does so with async Vulkan compute, meaning you get to see your frame quick even if the game already has the GPU busy with the next frame.
+> **Importante:** este projeto não é um port direto do compositor Linux (Wayland/DRM/Vulkan). Ele funciona como um overlay leve de captura e upscaling no estilo Magpie / Lossless Scaling.
 
-It also runs on top of a regular desktop, the 'nested' usecase steamcompmgr didn't support.
+## O que vem no pacote (GitHub Actions)
 
- - Because the game is running in its own personal Xwayland sandbox desktop, it can't interfere with your desktop and your desktop can't interfere with it.
- - You can spoof a virtual screen with a desired resolution and refresh rate as the only thing the game sees, and control/resize the output as needed. This can be useful in exotic display configurations like ultrawide or multi-monitor setups that involve rotation.
+1. Acesse a aba **Actions** → workflow **Build Windows (Low-End)** → baixe o artefato **`winscope-windows-x64.zip`**.
+2. Extraia os 3 arquivos na **mesma pasta**:
+   - `winscope.exe` (compositor/upscaler CLI)
+   - `winscope-launcher.exe` (interface gráfica escura com suporte a controle XInput)
+   - `upscale.hlsl` (shader com 6 filtros + cena Demo Cubo 3D)
 
-It runs on Mesa + AMD or Intel, and could be made to run on other Mesa/DRM drivers with minimal work. AMD requires Mesa 20.3+, Intel requires Mesa 21.2+. For NVIDIA's proprietary driver, version 515.43.04+ is required (make sure the `nvidia-drm.modeset=1` kernel parameter is set).
+## Comparação com o Gamescope original
 
-If running RadeonSI clients with older cards (GFX8 and below), currently have to set `R600_DEBUG=nodcc`, or corruption will be observed until the stack picks up DRM modifiers support.
+- **Já implementado / equivalente:** CLI (`-w/-h/-W/-H/-r/-F/-S/--sharpness/--profile/--monitor/--demo`), captura DXGI multi-monitor sem loop de espelho (`WDA_EXCLUDEFROMCAPTURE`), 6 filtros single-pass leves (`pixel`, `linear`, `cas`, `sgsr`, `fsr`, `nis`), 4 modos de escala (`fit`, `fill`, `integer`, `stretch`), modo baixa latência (`ALLOW_TEARING`), perfis (`entrada`, `media`, `topo`) e launcher nativo `.exe` com suporte a gamepad.
+- **Ainda não implementado:** isolamento completo de sessão/janela, HDR/VRR avançado, shaders oficiais multi-pass em compute e remapeamento automático de cursor dentro de janelas escaladas.
 
-## Building
+## Uso pelo Launcher (Mouse, Teclado e Gamepad)
 
-Dependent first (**Debian/Debian-based**):
-```
-apt install meson ninja-build pkg-config cmake libpipewire-0.3-dev hwdata libx11-dev libwayland-dev libvulkan-dev wayland-protocols libx11-xcb-dev libxdamage-dev libxcomposite-dev libxcursor-dev libxxf86vm-dev libxtst-dev libxres-dev libxmu-dev libxkbcommon-dev libcap-dev libsdl2-dev libavif-dev libpixman-1-dev liblcms2-dev libseat-dev libinput-dev xwayland libxcb-composite0-dev libxcb-ewmh-dev libxcb-icccm4-dev libxcb-res0-dev glslang-tools libluajit-5.1-dev libcatch2-dev
-```
+Abra **`winscope-launcher.exe`**:
+- **D-Pad / Analógico Esquerdo (↑ ↓):** navegar entre perfis, opções e botões
+- **D-Pad / Analógico Esquerdo (← →):** alterar algoritmo, modo, nitidez, resolução, FPS e atraso
+- **LB / RB:** trocar perfil rapidamente (*Entrada / iGPU*, *Média / 1080p*, *Topo / 1440p*, *Retro / Pixel*)
+- **A:** confirmar · **X:** Demo Cubo 3D · **Start:** Escalar agora · **B:** cancelar/sair
 
-Dependent first (**openSUSE**):
-```
-zypper install meson ninja pkg-config cmake pipewire-devel hwdata libX11-devel wayland-devel vulkan-devel wayland-protocols-devel libXdamage-devel libXcomposite-devel libXcursor-devel libXxf86vm-devel libXtst-devel libXres-devel libXmu-devel libxkbcommon-devel libcap-devel SDL2-devel libavif-devel libpixman-1-0-devel liblcms2-devel seatd-devel libinput-devel xwayland libxcb-devel xcb-util-wm-devel glslang-devel luajit-devel Catch2-devel
-```
+## Uso por linha de comando
 
-Build with:
+```powershell
+# Teste rápido com Cubo 3D
+winscope.exe --profile entrada -F cas -S fit --sharpness 5 --demo
 
-```
-git submodule update --init
-meson setup build/
-ninja -C build/
-build/src/gamescope -- <game>
-```
-
-Install with:
-
-```
-meson install -C build/ --skip-subprojects
-```
-
-## Keyboard shortcuts
-
-* **Super + F** : Toggle fullscreen
-* **Super + N** : Toggle nearest neighbour filtering
-* **Super + B** : Toggle bilinear filtering
-* **Super + U** : Toggle FSR upscaling
-* **Super + Y** : Toggle NIS upscaling
-* **Super + T** : Toggle SGSR upscaling
-* **Super + I** : Increase FSR sharpness by 1
-* **Super + O** : Decrease FSR sharpness by 1
-* **Super + S** : Take screenshot (currently goes to `/tmp/gamescope_$DATE.png`)
-* **Super + G** : Toggle keyboard grab
-
-## Examples
-
-On any X11 or Wayland desktop, you can set the Steam launch arguments of your game as follows:
-
-```sh
-# Upscale a 720p game to 1440p with integer scaling
-gamescope -h 720 -H 1440 -S integer -- %command%
-
-# Limit a vsynced game to 30 FPS
-gamescope -r 30 -- %command%
-
-# Run the game at 1080p, but scale output to a fullscreen 3440×1440 pillarboxed ultrawide window
-gamescope -w 1920 -h 1080 -W 3440 -H 1440 -b -- %command%
-```
-
-## Options
-
-See `gamescope --help` for a full list of options.
-
-* `-W`, `-H`: set the resolution used by gamescope. Resizing the gamescope window will update these settings. Ignored in embedded mode. If `-H` is specified but `-W` isn't, a 16:9 aspect ratio is assumed. Defaults to 1280×720.
-* `-w`, `-h`: set the resolution used by the game. If `-h` is specified but `-w` isn't, a 16:9 aspect ratio is assumed. Defaults to the values specified in `-W` and `-H`.
-* `-r`: set a frame-rate limit for the game. Specified in frames per second. Defaults to unlimited.
-* `-o`: set a frame-rate limit for the game when unfocused. Specified in frames per second. Defaults to unlimited.
-* `-F fsr`: use AMD FidelityFX™ Super Resolution 1.0 for upscaling
-* `-F nis`: use NVIDIA Image Scaling v1.0.3 for upscaling
-* `-F sgsr`: use Snapdragon™ Game Super Resolution 1 with RCAS sharpening for upscaling
-* `-S integer`: use integer scaling.
-* `-S stretch`: use stretch scaling, the game will fill the window. (e.g. 4:3 to 16:9)
-* `-b`: create a border-less window.
-* `-f`: create a full-screen window.
-
-## Reshade support
-
-Gamescope supports a subset of Reshade effects/shaders using the `--reshade-effect [path]` and `--reshade-technique-idx [idx]` command line parameters.
-
-This provides an easy way to do shader effects (ie. CRT shader, film grain, debugging HDR with histograms, etc) on top of whatever is being displayed in Gamescope without having to hook into the underlying process.
-
-Uniform/shader options can be modified programmatically via the `gamescope-reshade` wayland interface. Otherwise, they will just use their initializer values.
-
-Using Reshade effects will increase latency as there will be work performed on the general gfx + compute queue as opposed to only using the realtime async compute queue which can run in tandem with the game's gfx work.
-
-Using Reshade effects is **highly discouraged** for doing simple transformations which can be achieved with LUTs/CTMs which are possible to do in the DC (Display Core) on AMDGPU at scanout time, or with the current regular async compute composite path.
-The looks system where you can specify your own 3D LUTs would be a better alternative for such transformations.
-
-Pull requests for improving Reshade compatibility support are appreciated.
-
-## Status of Gamescope Packages
-
-[![Packaging status](https://repology.org/badge/vertical-allrepos/gamescope.svg?exclude_unsupported=1)](https://repology.org/project/gamescope/versions)
+# Abrir um jogo diretamente
+winscope.exe --profile media -w 1280 -h 720 -W 1920 -H 1080 -r 60 -F fsr -f -- "C:\Jogos\MeuJogo.exe"
