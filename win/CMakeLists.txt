@@ -90,4 +90,37 @@ target_link_libraries(winscope-launcher PRIVATE
   winmm
 )
 
+# Executável separado do Demo Cubo 3D (emula um jogo real para testar o winscope.exe)
+add_executable(winscope-cube WIN32
+  src/cube_demo_main.cpp
+)
+
+target_compile_definitions(winscope-cube PRIVATE
+  UNICODE
+  _UNICODE
+  WIN32_LEAN_AND_MEAN
+  NOMINMAX
+)
+
+if(MSVC)
+  target_compile_options(winscope-cube PRIVATE
+    /utf-8 /O2 /Oi /Ot /GL /arch:SSE2 /W4 /EHsc
+  )
+  target_link_options(winscope-cube PRIVATE /LTCG /SUBSYSTEM:WINDOWS)
+else()
+  target_compile_options(winscope-cube PRIVATE
+    -O2 -fno-exceptions -Wall -Wextra -msse4.1
+  )
+endif()
+
+target_link_libraries(winscope-cube PRIVATE
+  d3d11
+  dxgi
+  d3dcompiler
+  user32
+  gdi32
+  dwmapi
+  winmm
+)
+
 # Repositório base do fork: https://github.com/delmoro-pop/gamescope-win.git
