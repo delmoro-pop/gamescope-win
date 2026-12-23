@@ -52,7 +52,7 @@ target_link_libraries(winscope PRIVATE
 # Copia o shader HLSL selecionado junto do executável
 add_custom_command(TARGET winscope POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
-    "${CMAKE_SOURCE_DIR}/shaders/upscale_fsr1.hlsl"
+    "${CMAKE_SOURCE_DIR}/shaders/upscale.hlsl"
     "$<TARGET_FILE_DIR:winscope>/upscale.hlsl"
 )
 
