@@ -1,479 +1,356 @@
-// win/src/win32_compositor.cpp
-// Etapa 4: Multi-monitor (F5), Filtro CAS-lite/Nearest (F6), Proporção (Fit) + D3D11 zero-copy
-// Backend: D3D11 | Shader: fsr1
+// win/src/main.cpp
+// Etapa 5: CLI completo (estilo gamescope), perfis (entrada/media/topo), launcher de game.exe e Demo 3D.
+// Exemplo: winscope.exe --profile entrada -w 960 -h 540 -W 1280 -H 720 -F cas -r 60 -- "C:\Jogos\jogo.exe"
 
 #include <windows.h>
-#include <d3d11_4.h>
-#include <dxgi1_6.h>
-#include <d3dcompiler.h>
-#include <avrt.h>
-#include <wrl/client.h>
+#include <shellapi.h>
 #include <cstdint>
-#include <cmath>
-#include <vector>
+#include <cstdio>
+#include <cwchar>
 #include <string>
+#include <vector>
 
-#ifndef WDA_EXCLUDEFROMCAPTURE
-#define WDA_EXCLUDEFROMCAPTURE 0x00000011
-#endif
+struct WinScopeOptions {
+    uint32_t inW;
+    uint32_t inH;
+    uint32_t outW;
+    uint32_t outH;
+    double targetFps;
+    int filterMode;
+    int scalerMode;
+    float sharpness;
+    UINT monitorIndex;
+    bool fullscreen;
+    bool allowTearing;
+    bool demoMode;
+    const wchar_t* profileName;
+};
 
-using Microsoft::WRL::ComPtr;
+bool InitCompositor(HWND hwnd, const WinScopeOptions& opts);
+void ResizeCompositor(uint32_t width, uint32_t height);
+void RenderAndPresentFrame(float elapsedSec);
+void ShutdownCompositor();
+void ToggleDemoMode();
+void CycleMonitor();
+void CycleFilterMode();
+void CycleScalerMode();
+void CycleSharpness();
+void CycleZoom();
+bool IsDemoMode();
+const wchar_t* GetFilterLabel();
+const wchar_t* GetScalerLabel();
+UINT GetMonitorIndex();
+UINT GetMonitorCount();
+float GetSharpness();
+float GetZoom();
+void FramePacerInit();
+void FramePacerWait(double targetFps);
 
 namespace {
-struct ScaleConstants {
-    float texelSize[2];
-    float sharpness;
-    float pad0;
-    float uvOffset[2];
-    float uvScale[2];
-};
+bool g_running = true;
+bool g_fullscreen = false;
+WINDOWPLACEMENT g_prevPlacement{ sizeof(g_prevPlacement) };
+DWORD g_prevStyle = 0;
 
-struct CompositorState {
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
-    ComPtr<IDXGISwapChain1> swapchain;
-    ComPtr<IDXGISwapChain2> swapchain2;
-    ComPtr<ID3D11RenderTargetView> rtv;
-
-    // Pipeline de upscaling (triângulo fullscreen via SV_VertexID)
-    ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
-    ComPtr<ID3D11SamplerState> samplerLinear;
-    ComPtr<ID3D11SamplerState> samplerPoint;
-    ComPtr<ID3D11RasterizerState> rastNoCull;
-    ComPtr<ID3D11Buffer> constBuf;
-    bool shaderReady = false;
-
-    // Padrão de teste em VRAM (garante imagem nítida mesmo sem captura)
-    ComPtr<ID3D11Texture2D> testTex;
-    ComPtr<ID3D11ShaderResourceView> testSrv;
-    uint32_t testW = 640;
-    uint32_t testH = 360;
-
-    // Captura real DXGI Desktop Duplication (zero-copy na GPU)
-    ComPtr<IDXGIOutputDuplication> dupl;
-    ComPtr<ID3D11Texture2D> capTex;
-    ComPtr<ID3D11ShaderResourceView> capSrv;
-    uint32_t capW = 0;
-    uint32_t capH = 0;
-    DXGI_FORMAT capFormat = DXGI_FORMAT_UNKNOWN;
-    UINT outputIndex = 0;
-    UINT outputCount = 1;
-    bool captureReady = false;
-    bool useCapture = true;
-    bool pixelMode = false;
-
-    HANDLE frameWaitable = nullptr;
-    HANDLE mmcssHandle = nullptr;
-    bool tearingSupported = false;
-    UINT swapFlags = 0;
-    uint32_t outW = 1920;
-    uint32_t outH = 1080;
-    float sharpness = 0.50f;
-    float zoom = 1.0f;
-};
-
-CompositorState g_st{};
-
-bool CheckTearingSupport(IDXGIFactory5* factory) {
-    BOOL allow = FALSE;
-    if (SUCCEEDED(factory->CheckFeatureSupport(
-            DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow)))) {
-        return allow == TRUE;
-    }
-    return false;
+int ParseFilter(const std::wstring& s) {
+    if (s == L"pixel" || s == L"nearest") return 0;
+    if (s == L"linear") return 1;
+    if (s == L"cas" || s == L"cas-lite") return 2;
+    if (s == L"sgsr") return 3;
+    if (s == L"fsr" || s == L"fsr1") return 4;
+    if (s == L"nis") return 5;
+    return 2;
 }
 
-void CreateBackbufferRTV() {
-    g_st.rtv.Reset();
-    ComPtr<ID3D11Texture2D> backBuffer;
-    if (SUCCEEDED(g_st.swapchain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
-        g_st.device->CreateRenderTargetView(backBuffer.Get(), nullptr, &g_st.rtv);
+int ParseScaler(const std::wstring& s) {
+    if (s == L"fill") return 1;
+    if (s == L"integer" || s == L"int") return 2;
+    if (s == L"stretch") return 3;
+    return 0;
+}
+
+void ApplyProfilePreset(WinScopeOptions& opts, const std::wstring& prof) {
+    if (prof == L"media" || prof == L"mid") {
+        opts.profileName = L"MEDIA";
+        opts.inW = 1280; opts.inH = 720;
+        opts.outW = 1920; opts.outH = 1080;
+        opts.targetFps = 60.0;
+        opts.filterMode = 4; // FSR
+        opts.sharpness = 0.60f;
+        opts.allowTearing = true;
+    } else if (prof == L"topo" || prof == L"high") {
+        opts.profileName = L"TOPO";
+        opts.inW = 1920; opts.inH = 1080;
+        opts.outW = 2560; opts.outH = 1440;
+        opts.targetFps = 144.0;
+        opts.filterMode = 5; // NIS
+        opts.sharpness = 0.70f;
+        opts.allowTearing = true;
+    } else {
+        opts.profileName = L"ENTRADA";
+        opts.inW = 960; opts.inH = 540;
+        opts.outW = 1280; opts.outH = 720;
+        opts.targetFps = 60.0;
+        opts.filterMode = 2; // CAS-lite
+        opts.sharpness = 0.50f;
+        opts.allowTearing = true;
     }
 }
 
-std::wstring GetShaderPath() {
-    wchar_t exePath[MAX_PATH]{};
-    DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring path(exePath, len);
-    const size_t slash = path.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) {
-        path = path.substr(0, slash + 1);
-    }
-    return path + L"upscale.hlsl";
-}
-
-bool LoadUpscaleShader() {
-    const std::wstring shaderPath = GetShaderPath();
-    ComPtr<ID3DBlob> vsBlob, psBlob, errBlob;
-
-    HRESULT hr = D3DCompileFromFile(
-        shaderPath.c_str(), nullptr, nullptr,
-        "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-        &vsBlob, &errBlob
-    );
-    if (FAILED(hr) || !vsBlob) return false;
-
-    hr = D3DCompileFromFile(
-        shaderPath.c_str(), nullptr, nullptr,
-        "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-        &psBlob, &errBlob
-    );
-    if (FAILED(hr) || !psBlob) return false;
-
-    if (FAILED(g_st.device->CreateVertexShader(
-            vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_st.vs))) {
-        return false;
-    }
-    if (FAILED(g_st.device->CreatePixelShader(
-            psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &g_st.ps))) {
-        return false;
-    }
-
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth = sizeof(ScaleConstants);
-    cbDesc.Usage = D3D11_USAGE_DEFAULT;
-    cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    if (FAILED(g_st.device->CreateBuffer(&cbDesc, nullptr, &g_st.constBuf))) return false;
-
-    D3D11_SAMPLER_DESC samp{};
-    samp.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    samp.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samp.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-    samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-    g_st.device->CreateSamplerState(&samp, &g_st.samplerLinear);
-
-    samp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-    g_st.device->CreateSamplerState(&samp, &g_st.samplerPoint);
-
-    D3D11_RASTERIZER_DESC rd{};
-    rd.FillMode = D3D11_FILL_SOLID;
-    rd.CullMode = D3D11_CULL_NONE;
-    g_st.device->CreateRasterizerState(&rd, &g_st.rastNoCull);
-    return true;
-}
-
-void CreateTestPatternTexture() {
-    std::vector<uint32_t> pixels(static_cast<size_t>(g_st.testW) * g_st.testH);
-    for (uint32_t y = 0; y < g_st.testH; ++y) {
-        for (uint32_t x = 0; x < g_st.testW; ++x) {
-            const uint32_t cell = ((x / 16) + (y / 16)) & 1;
-            const bool grid = (x % 64 == 0) || (y % 64 == 0);
-            const bool fineLine = ((x + y) % 90 == 0);
-            uint8_t r = static_cast<uint8_t>(cell ? 38 : 22);
-            uint8_t g = static_cast<uint8_t>(cell ? 52 + (y * 120 / g_st.testH) : 34 + (y * 90 / g_st.testH));
-            uint8_t b = static_cast<uint8_t>(cell ? 84 + (x * 130 / g_st.testW) : 58 + (x * 100 / g_st.testW));
-            if (grid) { r = 110; g = 180; b = 255; }
-            if (fineLine) { r = 245; g = 210; b = 120; }
-            pixels[static_cast<size_t>(y) * g_st.testW + x] =
-                (255u << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
-        }
-    }
-
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = g_st.testW;
-    td.Height = g_st.testH;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_IMMUTABLE;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-    D3D11_SUBRESOURCE_DATA init{};
-    init.pSysMem = pixels.data();
-    init.SysMemPitch = g_st.testW * 4;
-    if (SUCCEEDED(g_st.device->CreateTexture2D(&td, &init, &g_st.testTex))) {
-        g_st.device->CreateShaderResourceView(g_st.testTex.Get(), nullptr, &g_st.testSrv);
-    }
-}
-
-UINT CountOutputs(IDXGIAdapter* adapter) {
-    UINT count = 0;
-    ComPtr<IDXGIOutput> tmp;
-    while (SUCCEEDED(adapter->EnumOutputs(count, &tmp))) {
-        tmp.Reset();
-        count++;
-    }
-    return count > 0 ? count : 1;
-}
-
-bool InitDesktopCapture(IDXGIAdapter* adapter, UINT index) {
-    g_st.dupl.Reset();
-    g_st.capTex.Reset();
-    g_st.capSrv.Reset();
-    g_st.capW = 0;
-    g_st.capH = 0;
-    g_st.captureReady = false;
-    g_st.outputCount = CountOutputs(adapter);
-    g_st.outputIndex = index % g_st.outputCount;
-
-    ComPtr<IDXGIOutput> output;
-    if (FAILED(adapter->EnumOutputs(g_st.outputIndex, &output))) return false;
-    ComPtr<IDXGIOutput1> output1;
-    if (FAILED(output.As(&output1))) return false;
-    if (FAILED(output1->DuplicateOutput(g_st.device.Get(), &g_st.dupl))) return false;
-    g_st.captureReady = true;
-    return true;
-}
-
-void UpdateCaptureFrame() {
-    if (!g_st.captureReady || !g_st.dupl || !g_st.useCapture) return;
-
-    DXGI_OUTDUPL_FRAME_INFO info{};
-    ComPtr<IDXGIResource> res;
-    HRESULT hr = g_st.dupl->AcquireNextFrame(0, &info, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return;
-    if (FAILED(hr)) {
-        g_st.captureReady = false;
-        g_st.dupl.Reset();
-        return;
-    }
-
-    ComPtr<ID3D11Texture2D> srcTex;
-    if (SUCCEEDED(res.As(&srcTex))) {
-        D3D11_TEXTURE2D_DESC desc{};
-        srcTex->GetDesc(&desc);
-        if (!g_st.capTex || g_st.capW != desc.Width || g_st.capH != desc.Height || g_st.capFormat != desc.Format) {
-            g_st.capTex.Reset();
-            g_st.capSrv.Reset();
-            D3D11_TEXTURE2D_DESC copyDesc{};
-            copyDesc.Width = desc.Width;
-            copyDesc.Height = desc.Height;
-            copyDesc.MipLevels = 1;
-            copyDesc.ArraySize = 1;
-            copyDesc.Format = desc.Format;
-            copyDesc.SampleDesc.Count = 1;
-            copyDesc.Usage = D3D11_USAGE_DEFAULT;
-            copyDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(g_st.device->CreateTexture2D(&copyDesc, nullptr, &g_st.capTex))) {
-                g_st.device->CreateShaderResourceView(g_st.capTex.Get(), nullptr, &g_st.capSrv);
-                g_st.capW = desc.Width;
-                g_st.capH = desc.Height;
-                g_st.capFormat = desc.Format;
+void ToggleBorderlessFullscreen(HWND hwnd) {
+    if (!g_fullscreen) {
+        g_prevStyle = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_STYLE));
+        if (GetWindowPlacement(hwnd, &g_prevPlacement)) {
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                SetWindowLongW(hwnd, GWL_STYLE, g_prevStyle & ~WS_OVERLAPPEDWINDOW);
+                SetWindowPos(
+                    hwnd, HWND_TOP,
+                    mi.rcMonitor.left, mi.rcMonitor.top,
+                    mi.rcMonitor.right - mi.rcMonitor.left,
+                    mi.rcMonitor.bottom - mi.rcMonitor.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+                );
+                g_fullscreen = true;
             }
         }
-        if (g_st.capTex) {
-            g_st.context->CopyResource(g_st.capTex.Get(), srcTex.Get());
-        }
+    } else {
+        SetWindowLongW(hwnd, GWL_STYLE, g_prevStyle);
+        SetWindowPlacement(hwnd, &g_prevPlacement);
+        SetWindowPos(
+            hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+        );
+        g_fullscreen = false;
     }
-    g_st.dupl->ReleaseFrame();
+}
+
+HANDLE LaunchGameCommand(const std::wstring& cmdLine) {
+    if (cmdLine.empty()) return nullptr;
+    std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
+    buf.push_back(L'\0');
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        return pi.hProcess;
+    }
+    return nullptr;
+}
+
+LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) {
+            ResizeCompositor(LOWORD(lParam), HIWORD(lParam));
+        }
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) { g_running = false; PostQuitMessage(0); return 0; }
+        if (wParam == VK_F2) { ToggleDemoMode(); return 0; }
+        if (wParam == VK_F3) { CycleSharpness(); return 0; }
+        if (wParam == VK_F4) { CycleZoom(); return 0; }
+        if (wParam == VK_F5) { CycleMonitor(); return 0; }
+        if (wParam == VK_F6) { CycleFilterMode(); return 0; }
+        if (wParam == VK_F7) { CycleScalerMode(); return 0; }
+        if (wParam == VK_F11) { ToggleBorderlessFullscreen(hwnd); return 0; }
+        break;
+    case WM_DESTROY:
+        g_running = false;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 } // namespace
 
-bool InitCompositor(HWND hwnd, uint32_t width, uint32_t height) {
-    g_st.outW = (width > 0) ? width : 960;
-    g_st.outH = (height > 0) ? height : 540;
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
+    WinScopeOptions opts{
+        960, 540,
+        1280, 720,
+        60.0,
+        2,
+        0,
+        0.50f,
+        0,
+        true,
+        true,
+        false,
+        L"ENTRADA"
+    };
 
-    // Impede efeito espelho infinito quando captura a própria tela (Win10 2004+/11)
-    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-
-    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    HRESULT hr = D3D11CreateDevice(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        levels, 2, D3D11_SDK_VERSION,
-        &g_st.device, nullptr, &g_st.context
-    );
-    if (FAILED(hr)) return false;
-
-    ComPtr<IDXGIDevice> dxgiDevice;
-    ComPtr<IDXGIAdapter> adapter;
-    ComPtr<IDXGIFactory5> factory;
-    g_st.device.As(&dxgiDevice);
-    dxgiDevice->GetAdapter(&adapter);
-    adapter->GetParent(IID_PPV_ARGS(&factory));
-
-    g_st.tearingSupported = CheckTearingSupport(factory.Get());
-    g_st.swapFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    if (!g_st.tearingSupported) {
-        g_st.swapFlags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    }
-
-    DXGI_SWAP_CHAIN_DESC1 scDesc{};
-    scDesc.Width = g_st.outW;
-    scDesc.Height = g_st.outH;
-    scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    scDesc.SampleDesc.Count = 1;
-    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 2;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    scDesc.Scaling = DXGI_SCALING_STRETCH;
-    scDesc.Flags = g_st.swapFlags;
-
-    hr = factory->CreateSwapChainForHwnd(
-        g_st.device.Get(), hwnd, &scDesc, nullptr, nullptr, &g_st.swapchain
-    );
-    if (FAILED(hr)) return false;
-
-    factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-    if (SUCCEEDED(g_st.swapchain.As(&g_st.swapchain2))) {
-        g_st.swapchain2->SetMaximumFrameLatency(1);
-        g_st.frameWaitable = g_st.swapchain2->GetFrameLatencyWaitableObject();
-    }
-
-    CreateBackbufferRTV();
-    CreateTestPatternTexture();
-    g_st.shaderReady = LoadUpscaleShader();
-    InitDesktopCapture(adapter.Get(), 0);
-
-    DWORD taskIdx = 0;
-    g_st.mmcssHandle = AvSetMmThreadCharacteristicsW(L"Games", &taskIdx);
-    return g_st.rtv != nullptr;
-}
-
-void ToggleCaptureMode() {
-    g_st.useCapture = !g_st.useCapture;
-    if (g_st.useCapture && !g_st.captureReady && g_st.device) {
-        ComPtr<IDXGIDevice> dxgiDevice;
-        ComPtr<IDXGIAdapter> adapter;
-        g_st.device.As(&dxgiDevice);
-        if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
-            InitDesktopCapture(adapter.Get(), g_st.outputIndex);
+    std::wstring gameCmd;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        bool afterDash = false;
+        for (int i = 1; i < argc; ++i) {
+            std::wstring a = argv[i];
+            if (afterDash) {
+                if (!gameCmd.empty()) gameCmd += L" ";
+                gameCmd += (a.find(L' ') != std::wstring::npos) ? (L"\"" + a + L"\"") : a;
+                continue;
+            }
+            if (a == L"--") { afterDash = true; continue; }
+            if (a == L"--help" || a == L"-?") {
+                MessageBoxW(
+                    nullptr,
+                    L"Uso: winscope.exe [opções] [-- game.exe]\n\n"
+                    L"  --profile <entrada|media|topo>\n"
+                    L"  -w <inW> -h <inH>   Resolução interna\n"
+                    L"  -W <outW> -H <outH> Resolução de saída\n"
+                    L"  -r <fps>            Limite de FPS\n"
+                    L"  -F <pixel|linear|cas|sgsr|fsr|nis>\n"
+                    L"  -S <fit|fill|integer|stretch>\n"
+                    L"  --sharpness <0-10>\n"
+                    L"  --monitor <0|1|2>\n"
+                    L"  -f / --fullscreen   Tela cheia sem borda\n"
+                    L"  --immediate-flips / --vsync\n"
+                    L"  --demo              Cubo 3D + Anel FurMark na GPU\n\n"
+                    L"Teclas: F2 Demo/Tela | F3 Nitidez | F4 Zoom | F5 Monitor | F6 Upscaler | F7 Escala | F11 Cheia",
+                    L"winscope — Ajuda CLI",
+                    MB_OK | MB_ICONINFORMATION
+                );
+                LocalFree(argv);
+                return 0;
+            }
+            if (a == L"--profile" && i + 1 < argc) { ApplyProfilePreset(opts, argv[++i]); continue; }
+            if (a == L"-w" && i + 1 < argc) { opts.inW = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
+            if (a == L"-h" && i + 1 < argc) { opts.inH = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
+            if (a == L"-W" && i + 1 < argc) { opts.outW = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
+            if (a == L"-H" && i + 1 < argc) { opts.outH = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
+            if (a == L"-r" && i + 1 < argc) { opts.targetFps = _wtof(argv[++i]); continue; }
+            if (a == L"-F" && i + 1 < argc) { opts.filterMode = ParseFilter(argv[++i]); continue; }
+            if (a == L"-S" && i + 1 < argc) { opts.scalerMode = ParseScaler(argv[++i]); continue; }
+            if (a == L"--sharpness" && i + 1 < argc) {
+                int sh = _wtoi(argv[++i]);
+                if (sh < 0) sh = 0;
+                if (sh > 10) sh = 10;
+                opts.sharpness = static_cast<float>(sh) / 10.0f;
+                continue;
+            }
+            if (a == L"--monitor" && i + 1 < argc) { opts.monitorIndex = static_cast<UINT>(_wtoi(argv[++i])); continue; }
+            if (a == L"-f" || a == L"--fullscreen") { opts.fullscreen = true; continue; }
+            if (a == L"--immediate-flips") { opts.allowTearing = true; continue; }
+            if (a == L"--vsync") { opts.allowTearing = false; continue; }
+            if (a == L"--demo") { opts.demoMode = true; continue; }
+            // Argumento posicional sem '--' vira comando de jogo
+            if (a[0] != L'-') {
+                afterDash = true;
+                gameCmd = (a.find(L' ') != std::wstring::npos) ? (L"\"" + a + L"\"") : a;
+            }
         }
-    }
-}
-
-void CycleMonitor() {
-    if (!g_st.device) return;
-    ComPtr<IDXGIDevice> dxgiDevice;
-    ComPtr<IDXGIAdapter> adapter;
-    g_st.device.As(&dxgiDevice);
-    if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
-        g_st.useCapture = true;
-        InitDesktopCapture(adapter.Get(), g_st.outputIndex + 1);
-    }
-}
-
-void ToggleFilterMode() {
-    g_st.pixelMode = !g_st.pixelMode;
-}
-
-void CycleSharpness() {
-    if (g_st.sharpness < 0.25f) g_st.sharpness = 0.35f;
-    else if (g_st.sharpness < 0.55f) g_st.sharpness = 0.65f;
-    else if (g_st.sharpness < 0.90f) g_st.sharpness = 1.0f;
-    else g_st.sharpness = 0.0f;
-}
-
-void CycleZoom() {
-    if (g_st.zoom < 1.2f) g_st.zoom = 1.5f;
-    else if (g_st.zoom < 1.8f) g_st.zoom = 2.0f;
-    else g_st.zoom = 1.0f;
-}
-
-bool IsUsingCapture() { return g_st.useCapture && g_st.capSrv != nullptr; }
-bool IsPixelMode() { return g_st.pixelMode; }
-UINT GetMonitorIndex() { return g_st.outputIndex + 1; }
-UINT GetMonitorCount() { return g_st.outputCount; }
-float GetSharpness() { return g_st.sharpness; }
-float GetZoom() { return g_st.zoom; }
-
-void ResizeCompositor(uint32_t width, uint32_t height) {
-    if (!g_st.swapchain || width == 0 || height == 0) return;
-    g_st.outW = width;
-    g_st.outH = height;
-    g_st.rtv.Reset();
-    g_st.context->Flush();
-    if (SUCCEEDED(g_st.swapchain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, g_st.swapFlags))) {
-        CreateBackbufferRTV();
-    }
-}
-
-void RenderAndPresentFrame(float elapsedSec) {
-    UNREFERENCED_PARAMETER(elapsedSec);
-    if (!g_st.swapchain || !g_st.rtv) return;
-    if (g_st.frameWaitable) {
-        WaitForSingleObjectEx(g_st.frameWaitable, 100, TRUE);
+        LocalFree(argv);
     }
 
-    UpdateCaptureFrame();
-
-    ID3D11RenderTargetView* rtv = g_st.rtv.Get();
-    g_st.context->OMSetRenderTargets(1, &rtv, nullptr);
-
-    // Fundo escuro para bordas letterbox ao preservar proporção
-    const float bg[4] = { 0.04f, 0.05f, 0.08f, 1.0f };
-    g_st.context->ClearRenderTargetView(rtv, bg);
-
-    ID3D11ShaderResourceView* srv = (g_st.useCapture && g_st.capSrv) ? g_st.capSrv.Get() : g_st.testSrv.Get();
-    const float srcW = static_cast<float>((g_st.useCapture && g_st.capSrv) ? g_st.capW : g_st.testW);
-    const float srcH = static_cast<float>((g_st.useCapture && g_st.capSrv) ? g_st.capH : g_st.testH);
-
-    if (g_st.shaderReady && srv && srcW > 0.0f && srcH > 0.0f) {
-        const float uvScale = 1.0f / g_st.zoom;
-        const float uvOffset = (1.0f - uvScale) * 0.5f;
-
-        // Viewport preservando proporção (Fit / Letterbox)
-        const float outW = static_cast<float>(g_st.outW);
-        const float outH = static_cast<float>(g_st.outH);
-        const float cropW = srcW * uvScale;
-        const float cropH = srcH * uvScale;
-        const float sx = outW / cropW;
-        const float sy = outH / cropH;
-        const float fit = (sx < sy) ? sx : sy;
-
-        D3D11_VIEWPORT vp{};
-        vp.Width = cropW * fit;
-        vp.Height = cropH * fit;
-        vp.TopLeftX = (outW - vp.Width) * 0.5f;
-        vp.TopLeftY = (outH - vp.Height) * 0.5f;
-        vp.MaxDepth = 1.0f;
-        g_st.context->RSSetViewports(1, &vp);
-
-        ScaleConstants cb{
-            { 1.0f / srcW, 1.0f / srcH },
-            g_st.pixelMode ? 0.0f : g_st.sharpness,
-            0.0f,
-            { uvOffset, uvOffset },
-            { uvScale, uvScale }
-        };
-        g_st.context->UpdateSubresource(g_st.constBuf.Get(), 0, nullptr, &cb, 0, 0);
-
-        g_st.context->IASetInputLayout(nullptr);
-        g_st.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        g_st.context->RSSetState(g_st.rastNoCull.Get());
-        g_st.context->VSSetShader(g_st.vs.Get(), nullptr, 0);
-        g_st.context->PSSetShader(g_st.ps.Get(), nullptr, 0);
-        ID3D11Buffer* cbs[1] = { g_st.constBuf.Get() };
-        g_st.context->PSSetConstantBuffers(0, 1, cbs);
-        g_st.context->PSSetShaderResources(0, 1, &srv);
-        ID3D11SamplerState* samp = g_st.pixelMode ? g_st.samplerPoint.Get() : g_st.samplerLinear.Get();
-        g_st.context->PSSetSamplers(0, 1, &samp);
-        g_st.context->Draw(3, 0);
-
-        ID3D11ShaderResourceView* nullSrv[1] = { nullptr };
-        g_st.context->PSSetShaderResources(0, 1, nullSrv);
+    // Se abriu sem argumentos, inicia no modo Demo 3D para testar na hora
+    if (argc <= 1) {
+        opts.demoMode = true;
     }
 
-    const UINT syncInterval = 0;
-    const UINT presentFlags = (syncInterval == 0 && g_st.tearingSupported)
-        ? DXGI_PRESENT_ALLOW_TEARING : 0;
-    g_st.swapchain->Present(syncInterval, presentFlags);
-}
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.lpfnWndProc = WindowProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"WinScopeWindowClass";
+    RegisterClassExW(&wc);
 
-void ShutdownCompositor() {
-    if (g_st.mmcssHandle) {
-        AvRevertMmThreadCharacteristics(g_st.mmcssHandle);
-        g_st.mmcssHandle = nullptr;
+    RECT rc{ 0, 0, static_cast<LONG>(opts.outW), static_cast<LONG>(opts.outH) };
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND hwnd = CreateWindowExW(
+        0, wc.lpszClassName,
+        L"winscope — Etapa 5 (F2 Demo/Tela | F6 Upscaler | F7 Escala | F11 Cheia)",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        rc.right - rc.left, rc.bottom - rc.top,
+        nullptr, nullptr, hInst, nullptr
+    );
+    if (!hwnd) return 1;
+
+    if (!InitCompositor(hwnd, opts)) {
+        MessageBoxW(hwnd, L"Falha ao inicializar D3D11.", L"winscope", MB_OK | MB_ICONERROR);
+        DestroyWindow(hwnd);
+        return 2;
     }
-    if (g_st.frameWaitable) {
-        CloseHandle(g_st.frameWaitable);
-        g_st.frameWaitable = nullptr;
+
+    HANDLE gameProc = nullptr;
+    if (!gameCmd.empty()) {
+        gameProc = LaunchGameCommand(gameCmd);
+        if (gameProc) opts.demoMode = false;
     }
-    g_st.dupl.Reset();
-    g_st.capSrv.Reset();
-    g_st.capTex.Reset();
-    g_st.testSrv.Reset();
-    g_st.testTex.Reset();
-    g_st.constBuf.Reset();
-    g_st.rastNoCull.Reset();
-    g_st.samplerPoint.Reset();
-    g_st.samplerLinear.Reset();
-    g_st.ps.Reset();
-    g_st.vs.Reset();
-    g_st.rtv.Reset();
-    g_st.swapchain2.Reset();
-    g_st.swapchain.Reset();
-    g_st.context.Reset();
-    g_st.device.Reset();
+
+    RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT, 'Q');
+    RegisterHotKey(nullptr, 2, MOD_CONTROL | MOD_ALT, 'F');
+    ShowWindow(hwnd, nCmdShow);
+    if (opts.fullscreen) {
+        ToggleBorderlessFullscreen(hwnd);
+    }
+    FramePacerInit();
+
+    LARGE_INTEGER freq{}, start{}, lastTitle{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    lastTitle = start;
+    uint32_t frames = 0;
+
+    MSG msg{};
+    while (g_running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT || (msg.message == WM_HOTKEY && msg.wParam == 1)) {
+                g_running = false;
+                break;
+            }
+            if (msg.message == WM_HOTKEY && msg.wParam == 2) {
+                ToggleBorderlessFullscreen(hwnd);
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!g_running) break;
+
+        if (gameProc && WaitForSingleObject(gameProc, 0) == WAIT_OBJECT_0) {
+            CloseHandle(gameProc);
+            gameProc = nullptr;
+        }
+
+        QueryPerformanceCounter(&now);
+        const float elapsedSec = static_cast<float>(
+            static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart)
+        );
+
+        RenderAndPresentFrame(elapsedSec);
+        frames++;
+
+        const double dtTitle =
+            static_cast<double>(now.QuadPart - lastTitle.QuadPart) / static_cast<double>(freq.QuadPart);
+        if (dtTitle >= 0.4 && !g_fullscreen) {
+            const double fps = static_cast<double>(frames) / dtTitle;
+            wchar_t title[280]{};
+            swprintf_s(
+                title,
+                L"winscope [%s] | %.1f FPS | %s M%u/%u | %s/%s %.0f%% | %.1fx",
+                opts.profileName,
+                fps,
+                IsDemoMode() ? L"DEMO-3D" : L"TELA",
+                GetMonitorIndex(),
+                GetMonitorCount(),
+                GetFilterLabel(),
+                GetScalerLabel(),
+                GetSharpness() * 100.0f,
+                GetZoom()
+            );
+            SetWindowTextW(hwnd, title);
+            frames = 0;
+            lastTitle = now;
+        }
+
+        FramePacerWait(opts.targetFps > 1.0 ? opts.targetFps : 60.0);
+    }
+
+    if (gameProc) CloseHandle(gameProc);
+    UnregisterHotKey(nullptr, 2);
+    UnregisterHotKey(nullptr, 1);
+    ShutdownCompositor();
+    return 0;
 }
