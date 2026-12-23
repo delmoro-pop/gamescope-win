@@ -1,356 +1,133 @@
-// win/src/main.cpp
-// Etapa 5: CLI completo (estilo gamescope), perfis (entrada/media/topo), launcher de game.exe e Demo 3D.
-// Exemplo: winscope.exe --profile entrada -w 960 -h 540 -W 1280 -H 720 -F cas -r 60 -- "C:\Jogos\jogo.exe"
+// win/shaders/upscale.hlsl
+// Etapa 5: 6 upscalers (pixel, linear, cas, sgsr, fsr, nis) + PSDemo (Cubo 3D + Anel FurMark).
 
-#include <windows.h>
-#include <shellapi.h>
-#include <cstdint>
-#include <cstdio>
-#include <cwchar>
-#include <string>
-#include <vector>
-
-struct WinScopeOptions {
-    uint32_t inW;
-    uint32_t inH;
-    uint32_t outW;
-    uint32_t outH;
-    double targetFps;
-    int filterMode;
-    int scalerMode;
-    float sharpness;
-    UINT monitorIndex;
-    bool fullscreen;
-    bool allowTearing;
-    bool demoMode;
-    const wchar_t* profileName;
+struct PSInput {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
 };
 
-bool InitCompositor(HWND hwnd, const WinScopeOptions& opts);
-void ResizeCompositor(uint32_t width, uint32_t height);
-void RenderAndPresentFrame(float elapsedSec);
-void ShutdownCompositor();
-void ToggleDemoMode();
-void CycleMonitor();
-void CycleFilterMode();
-void CycleScalerMode();
-void CycleSharpness();
-void CycleZoom();
-bool IsDemoMode();
-const wchar_t* GetFilterLabel();
-const wchar_t* GetScalerLabel();
-UINT GetMonitorIndex();
-UINT GetMonitorCount();
-float GetSharpness();
-float GetZoom();
-void FramePacerInit();
-void FramePacerWait(double targetFps);
+cbuffer ScaleConstants : register(b0) {
+    float2 texelSize;
+    float  sharpness;  // 0.0 a 1.0 (padrao: 0.50)
+    float  filterMode; // 0=pixel, 1=linear, 2=cas, 3=sgsr, 4=fsr, 5=nis
+    float2 uvOffset;
+    float2 uvScale;
+    float2 demoRes;
+    float  time;
+    float  _pad0;
+};
 
-namespace {
-bool g_running = true;
-bool g_fullscreen = false;
-WINDOWPLACEMENT g_prevPlacement{ sizeof(g_prevPlacement) };
-DWORD g_prevStyle = 0;
+Texture2D    srcTex : register(t0);
+SamplerState mainSampler : register(s0);
 
-int ParseFilter(const std::wstring& s) {
-    if (s == L"pixel" || s == L"nearest") return 0;
-    if (s == L"linear") return 1;
-    if (s == L"cas" || s == L"cas-lite") return 2;
-    if (s == L"sgsr") return 3;
-    if (s == L"fsr" || s == L"fsr1") return 4;
-    if (s == L"nis") return 5;
-    return 2;
+PSInput VSMain(uint id : SV_VertexID) {
+    PSInput o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
 }
 
-int ParseScaler(const std::wstring& s) {
-    if (s == L"fill") return 1;
-    if (s == L"integer" || s == L"int") return 2;
-    if (s == L"stretch") return 3;
-    return 0;
+float4 PSMain(PSInput input) : SV_TARGET {
+    float2 uv = uvOffset + input.uv * uvScale;
+    float3 c = srcTex.SampleLevel(mainSampler, uv, 0).rgb;
+
+    // 0 = Pixel/Nearest | 1 = Linear
+    if (filterMode < 1.5) {
+        return float4(c, 1.0);
+    }
+
+    float3 n = srcTex.SampleLevel(mainSampler, uv + float2(0.0, -texelSize.y), 0).rgb;
+    float3 s = srcTex.SampleLevel(mainSampler, uv + float2(0.0,  texelSize.y), 0).rgb;
+    float3 w = srcTex.SampleLevel(mainSampler, uv + float2(-texelSize.x, 0.0), 0).rgb;
+    float3 e = srcTex.SampleLevel(mainSampler, uv + float2( texelSize.x, 0.0), 0).rgb;
+
+    float3 mn = min(c, min(min(n, s), min(w, e)));
+    float3 mx = max(c, max(max(n, s), max(w, e)));
+
+    // 3 = SGSR-lite
+    if (filterMode > 2.5 && filterMode < 3.5) {
+        float lc = dot(c, float3(0.299, 0.587, 0.114));
+        float ln = dot(n, float3(0.299, 0.587, 0.114));
+        float ls = dot(s, float3(0.299, 0.587, 0.114));
+        float lw = dot(w, float3(0.299, 0.587, 0.114));
+        float le = dot(e, float3(0.299, 0.587, 0.114));
+        float edge = (4.0 * lc - (ln + ls + lw + le));
+        float3 col = saturate(c + edge * (0.45 * sharpness));
+        return float4(col, 1.0);
+    }
+
+    // 2 = CAS-lite | 4 = FSR/RCAS-lite | 5 = NIS-lite
+    float peak = (filterMode > 4.5) ? 0.24 : (filterMode > 3.5) ? 0.21 : 0.16;
+    float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+    float3 weight = -amp * lerp(0.0, peak, sharpness);
+    float3 outColor = (c + (n + s + w + e) * weight) / (1.0 + 4.0 * weight);
+    return float4(saturate(outColor), 1.0);
 }
 
-void ApplyProfilePreset(WinScopeOptions& opts, const std::wstring& prof) {
-    if (prof == L"media" || prof == L"mid") {
-        opts.profileName = L"MEDIA";
-        opts.inW = 1280; opts.inH = 720;
-        opts.outW = 1920; opts.outH = 1080;
-        opts.targetFps = 60.0;
-        opts.filterMode = 4; // FSR
-        opts.sharpness = 0.60f;
-        opts.allowTearing = true;
-    } else if (prof == L"topo" || prof == L"high") {
-        opts.profileName = L"TOPO";
-        opts.inW = 1920; opts.inH = 1080;
-        opts.outW = 2560; opts.outH = 1440;
-        opts.targetFps = 144.0;
-        opts.filterMode = 5; // NIS
-        opts.sharpness = 0.70f;
-        opts.allowTearing = true;
-    } else {
-        opts.profileName = L"ENTRADA";
-        opts.inW = 960; opts.inH = 540;
-        opts.outW = 1280; opts.outH = 720;
-        opts.targetFps = 60.0;
-        opts.filterMode = 2; // CAS-lite
-        opts.sharpness = 0.50f;
-        opts.allowTearing = true;
-    }
-}
-
-void ToggleBorderlessFullscreen(HWND hwnd) {
-    if (!g_fullscreen) {
-        g_prevStyle = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_STYLE));
-        if (GetWindowPlacement(hwnd, &g_prevPlacement)) {
-            MONITORINFO mi{ sizeof(mi) };
-            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-                SetWindowLongW(hwnd, GWL_STYLE, g_prevStyle & ~WS_OVERLAPPEDWINDOW);
-                SetWindowPos(
-                    hwnd, HWND_TOP,
-                    mi.rcMonitor.left, mi.rcMonitor.top,
-                    mi.rcMonitor.right - mi.rcMonitor.left,
-                    mi.rcMonitor.bottom - mi.rcMonitor.top,
-                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED
-                );
-                g_fullscreen = true;
-            }
-        }
-    } else {
-        SetWindowLongW(hwnd, GWL_STYLE, g_prevStyle);
-        SetWindowPlacement(hwnd, &g_prevPlacement);
-        SetWindowPos(
-            hwnd, nullptr, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
-        );
-        g_fullscreen = false;
-    }
-}
-
-HANDLE LaunchGameCommand(const std::wstring& cmdLine) {
-    if (cmdLine.empty()) return nullptr;
-    std::vector<wchar_t> buf(cmdLine.begin(), cmdLine.end());
-    buf.push_back(L'\0');
-    STARTUPINFOW si{ sizeof(si) };
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread);
-        return pi.hProcess;
-    }
-    return nullptr;
-}
-
-LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_SIZE:
-        if (wParam != SIZE_MINIMIZED) {
-            ResizeCompositor(LOWORD(lParam), HIWORD(lParam));
-        }
-        return 0;
-    case WM_KEYDOWN:
-        if (wParam == VK_ESCAPE) { g_running = false; PostQuitMessage(0); return 0; }
-        if (wParam == VK_F2) { ToggleDemoMode(); return 0; }
-        if (wParam == VK_F3) { CycleSharpness(); return 0; }
-        if (wParam == VK_F4) { CycleZoom(); return 0; }
-        if (wParam == VK_F5) { CycleMonitor(); return 0; }
-        if (wParam == VK_F6) { CycleFilterMode(); return 0; }
-        if (wParam == VK_F7) { CycleScalerMode(); return 0; }
-        if (wParam == VK_F11) { ToggleBorderlessFullscreen(hwnd); return 0; }
-        break;
-    case WM_DESTROY:
-        g_running = false;
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-} // namespace
-
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
-    WinScopeOptions opts{
-        960, 540,
-        1280, 720,
-        60.0,
-        2,
-        0,
-        0.50f,
-        0,
-        true,
-        true,
-        false,
-        L"ENTRADA"
-    };
-
-    std::wstring gameCmd;
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) {
-        bool afterDash = false;
-        for (int i = 1; i < argc; ++i) {
-            std::wstring a = argv[i];
-            if (afterDash) {
-                if (!gameCmd.empty()) gameCmd += L" ";
-                gameCmd += (a.find(L' ') != std::wstring::npos) ? (L"\"" + a + L"\"") : a;
-                continue;
-            }
-            if (a == L"--") { afterDash = true; continue; }
-            if (a == L"--help" || a == L"-?") {
-                MessageBoxW(
-                    nullptr,
-                    L"Uso: winscope.exe [opções] [-- game.exe]\n\n"
-                    L"  --profile <entrada|media|topo>\n"
-                    L"  -w <inW> -h <inH>   Resolução interna\n"
-                    L"  -W <outW> -H <outH> Resolução de saída\n"
-                    L"  -r <fps>            Limite de FPS\n"
-                    L"  -F <pixel|linear|cas|sgsr|fsr|nis>\n"
-                    L"  -S <fit|fill|integer|stretch>\n"
-                    L"  --sharpness <0-10>\n"
-                    L"  --monitor <0|1|2>\n"
-                    L"  -f / --fullscreen   Tela cheia sem borda\n"
-                    L"  --immediate-flips / --vsync\n"
-                    L"  --demo              Cubo 3D + Anel FurMark na GPU\n\n"
-                    L"Teclas: F2 Demo/Tela | F3 Nitidez | F4 Zoom | F5 Monitor | F6 Upscaler | F7 Escala | F11 Cheia",
-                    L"winscope — Ajuda CLI",
-                    MB_OK | MB_ICONINFORMATION
-                );
-                LocalFree(argv);
-                return 0;
-            }
-            if (a == L"--profile" && i + 1 < argc) { ApplyProfilePreset(opts, argv[++i]); continue; }
-            if (a == L"-w" && i + 1 < argc) { opts.inW = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
-            if (a == L"-h" && i + 1 < argc) { opts.inH = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
-            if (a == L"-W" && i + 1 < argc) { opts.outW = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
-            if (a == L"-H" && i + 1 < argc) { opts.outH = static_cast<uint32_t>(_wtoi(argv[++i])); continue; }
-            if (a == L"-r" && i + 1 < argc) { opts.targetFps = _wtof(argv[++i]); continue; }
-            if (a == L"-F" && i + 1 < argc) { opts.filterMode = ParseFilter(argv[++i]); continue; }
-            if (a == L"-S" && i + 1 < argc) { opts.scalerMode = ParseScaler(argv[++i]); continue; }
-            if (a == L"--sharpness" && i + 1 < argc) {
-                int sh = _wtoi(argv[++i]);
-                if (sh < 0) sh = 0;
-                if (sh > 10) sh = 10;
-                opts.sharpness = static_cast<float>(sh) / 10.0f;
-                continue;
-            }
-            if (a == L"--monitor" && i + 1 < argc) { opts.monitorIndex = static_cast<UINT>(_wtoi(argv[++i])); continue; }
-            if (a == L"-f" || a == L"--fullscreen") { opts.fullscreen = true; continue; }
-            if (a == L"--immediate-flips") { opts.allowTearing = true; continue; }
-            if (a == L"--vsync") { opts.allowTearing = false; continue; }
-            if (a == L"--demo") { opts.demoMode = true; continue; }
-            // Argumento posicional sem '--' vira comando de jogo
-            if (a[0] != L'-') {
-                afterDash = true;
-                gameCmd = (a.find(L' ') != std::wstring::npos) ? (L"\"" + a + L"\"") : a;
-            }
-        }
-        LocalFree(argv);
-    }
-
-    // Se abriu sem argumentos, inicia no modo Demo 3D para testar na hora
-    if (argc <= 1) {
-        opts.demoMode = true;
-    }
-
-    WNDCLASSEXW wc{ sizeof(wc) };
-    wc.lpfnWndProc = WindowProc;
-    wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"WinScopeWindowClass";
-    RegisterClassExW(&wc);
-
-    RECT rc{ 0, 0, static_cast<LONG>(opts.outW), static_cast<LONG>(opts.outH) };
-    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName,
-        L"winscope — Etapa 5 (F2 Demo/Tela | F6 Upscaler | F7 Escala | F11 Cheia)",
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        rc.right - rc.left, rc.bottom - rc.top,
-        nullptr, nullptr, hInst, nullptr
+// ---------- Cena GPU Demo: Cubo 3D + Anel radial estilo FurMark ----------
+float3x3 RotYX(float ay, float ax) {
+    float cy = cos(ay), sy = sin(ay);
+    float cx = cos(ax), sx = sin(ax);
+    return mul(
+        float3x3(1, 0, 0,  0, cx, -sx,  0, sx, cx),
+        float3x3(cy, 0, sy,  0, 1, 0,  -sy, 0, cy)
     );
-    if (!hwnd) return 1;
+}
 
-    if (!InitCompositor(hwnd, opts)) {
-        MessageBoxW(hwnd, L"Falha ao inicializar D3D11.", L"winscope", MB_OK | MB_ICONERROR);
-        DestroyWindow(hwnd);
-        return 2;
+float sdBox(float3 p, float3 b) {
+    float3 q = abs(p) - b;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+}
+
+float mapDemo(float3 p) {
+    float3 q = mul(RotYX(time * 0.85, time * 0.52), p);
+    return sdBox(q, float3(0.72, 0.72, 0.72)) - 0.05;
+}
+
+float3 calcNormal(float3 p) {
+    float2 e = float2(0.0025, -0.0025);
+    return normalize(
+        e.xyy * mapDemo(p + e.xyy) +
+        e.yyx * mapDemo(p + e.yyx) +
+        e.yxy * mapDemo(p + e.yxy) +
+        e.xxx * mapDemo(p + e.xxx)
+    );
+}
+
+float4 PSDemo(PSInput input) : SV_TARGET {
+    float aspect = demoRes.x / max(demoRes.y, 1.0);
+    float2 p = input.uv * 2.0 - 1.0;
+    p.x *= aspect;
+    p.y = -p.y;
+
+    float r = length(p);
+    float ang = atan2(p.y + 1e-5, p.x);
+    float rays = 0.5 + 0.5 * cos(ang * 24.0 + time * 2.5 - r * 10.0);
+    float ring = smoothstep(0.70, 0.58, r) * smoothstep(0.30, 0.42, r);
+    float3 ringCol = lerp(float3(0.18, 0.45, 0.95), float3(0.98, 0.55, 0.16), rays);
+    float3 bg = float3(0.04, 0.06, 0.11) + ringCol * ring * (0.60 + 0.40 * rays);
+
+    float3 ro = float3(0.0, 0.0, 3.0);
+    float3 rd = normalize(float3(p, -1.75));
+    float t = 0.0;
+    bool hit = false;
+    for (int i = 0; i < 40; ++i) {
+        float3 pos = ro + rd * t;
+        float d = mapDemo(pos);
+        if (d < 0.004) { hit = true; break; }
+        t += d;
+        if (t > 6.5) break;
     }
 
-    HANDLE gameProc = nullptr;
-    if (!gameCmd.empty()) {
-        gameProc = LaunchGameCommand(gameCmd);
-        if (gameProc) opts.demoMode = false;
-    }
+    if (!hit) return float4(bg, 1.0);
 
-    RegisterHotKey(nullptr, 1, MOD_CONTROL | MOD_ALT, 'Q');
-    RegisterHotKey(nullptr, 2, MOD_CONTROL | MOD_ALT, 'F');
-    ShowWindow(hwnd, nCmdShow);
-    if (opts.fullscreen) {
-        ToggleBorderlessFullscreen(hwnd);
-    }
-    FramePacerInit();
-
-    LARGE_INTEGER freq{}, start{}, lastTitle{}, now{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
-    lastTitle = start;
-    uint32_t frames = 0;
-
-    MSG msg{};
-    while (g_running) {
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT || (msg.message == WM_HOTKEY && msg.wParam == 1)) {
-                g_running = false;
-                break;
-            }
-            if (msg.message == WM_HOTKEY && msg.wParam == 2) {
-                ToggleBorderlessFullscreen(hwnd);
-                continue;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if (!g_running) break;
-
-        if (gameProc && WaitForSingleObject(gameProc, 0) == WAIT_OBJECT_0) {
-            CloseHandle(gameProc);
-            gameProc = nullptr;
-        }
-
-        QueryPerformanceCounter(&now);
-        const float elapsedSec = static_cast<float>(
-            static_cast<double>(now.QuadPart - start.QuadPart) / static_cast<double>(freq.QuadPart)
-        );
-
-        RenderAndPresentFrame(elapsedSec);
-        frames++;
-
-        const double dtTitle =
-            static_cast<double>(now.QuadPart - lastTitle.QuadPart) / static_cast<double>(freq.QuadPart);
-        if (dtTitle >= 0.4 && !g_fullscreen) {
-            const double fps = static_cast<double>(frames) / dtTitle;
-            wchar_t title[280]{};
-            swprintf_s(
-                title,
-                L"winscope [%s] | %.1f FPS | %s M%u/%u | %s/%s %.0f%% | %.1fx",
-                opts.profileName,
-                fps,
-                IsDemoMode() ? L"DEMO-3D" : L"TELA",
-                GetMonitorIndex(),
-                GetMonitorCount(),
-                GetFilterLabel(),
-                GetScalerLabel(),
-                GetSharpness() * 100.0f,
-                GetZoom()
-            );
-            SetWindowTextW(hwnd, title);
-            frames = 0;
-            lastTitle = now;
-        }
-
-        FramePacerWait(opts.targetFps > 1.0 ? opts.targetFps : 60.0);
-    }
-
-    if (gameProc) CloseHandle(gameProc);
-    UnregisterHotKey(nullptr, 2);
-    UnregisterHotKey(nullptr, 1);
-    ShutdownCompositor();
-    return 0;
+    float3 pos = ro + rd * t;
+    float3 n = calcNormal(pos);
+    float3 ldir = normalize(float3(0.6, 0.75, 0.9));
+    float diff = max(dot(n, ldir), 0.0);
+    float spec = pow(max(dot(reflect(-ldir, n), -rd), 0.0001), 28.0);
+    float3 faceCol = 0.35 + 0.55 * abs(n);
+    float3 col = faceCol * (0.25 + 0.85 * diff) + float3(1.0, 0.95, 0.88) * spec * 0.65;
+    return float4(saturate(col), 1.0);
 }
