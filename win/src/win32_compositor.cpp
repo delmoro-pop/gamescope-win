@@ -1,5 +1,5 @@
 // win/src/win32_compositor.cpp
-// Etapa 3: Captura GPU zero-copy (DXGI Desktop Duplication) + Upscaling real via upscale.hlsl
+// Etapa 4: Multi-monitor (F5), Filtro CAS-lite/Nearest (F6), Proporção (Fit) + D3D11 zero-copy
 // Backend: D3D11 | Shader: fsr1
 
 #include <windows.h>
@@ -57,8 +57,11 @@ struct CompositorState {
     uint32_t capW = 0;
     uint32_t capH = 0;
     DXGI_FORMAT capFormat = DXGI_FORMAT_UNKNOWN;
+    UINT outputIndex = 0;
+    UINT outputCount = 1;
     bool captureReady = false;
     bool useCapture = true;
+    bool pixelMode = false;
 
     HANDLE frameWaitable = nullptr;
     HANDLE mmcssHandle = nullptr;
@@ -185,11 +188,28 @@ void CreateTestPatternTexture() {
     }
 }
 
-bool InitDesktopCapture(IDXGIAdapter* adapter) {
+UINT CountOutputs(IDXGIAdapter* adapter) {
+    UINT count = 0;
+    ComPtr<IDXGIOutput> tmp;
+    while (SUCCEEDED(adapter->EnumOutputs(count, &tmp))) {
+        tmp.Reset();
+        count++;
+    }
+    return count > 0 ? count : 1;
+}
+
+bool InitDesktopCapture(IDXGIAdapter* adapter, UINT index) {
     g_st.dupl.Reset();
+    g_st.capTex.Reset();
+    g_st.capSrv.Reset();
+    g_st.capW = 0;
+    g_st.capH = 0;
     g_st.captureReady = false;
+    g_st.outputCount = CountOutputs(adapter);
+    g_st.outputIndex = index % g_st.outputCount;
+
     ComPtr<IDXGIOutput> output;
-    if (FAILED(adapter->EnumOutputs(0, &output))) return false;
+    if (FAILED(adapter->EnumOutputs(g_st.outputIndex, &output))) return false;
     ComPtr<IDXGIOutput1> output1;
     if (FAILED(output.As(&output1))) return false;
     if (FAILED(output1->DuplicateOutput(g_st.device.Get(), &g_st.dupl))) return false;
@@ -242,8 +262,8 @@ void UpdateCaptureFrame() {
 } // namespace
 
 bool InitCompositor(HWND hwnd, uint32_t width, uint32_t height) {
-    g_st.outW = (width > 0) ? width : 800;
-    g_st.outH = (height > 0) ? height : 450;
+    g_st.outW = (width > 0) ? width : 960;
+    g_st.outH = (height > 0) ? height : 540;
 
     // Impede efeito espelho infinito quando captura a própria tela (Win10 2004+/11)
     SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -294,7 +314,7 @@ bool InitCompositor(HWND hwnd, uint32_t width, uint32_t height) {
     CreateBackbufferRTV();
     CreateTestPatternTexture();
     g_st.shaderReady = LoadUpscaleShader();
-    InitDesktopCapture(adapter.Get());
+    InitDesktopCapture(adapter.Get(), 0);
 
     DWORD taskIdx = 0;
     g_st.mmcssHandle = AvSetMmThreadCharacteristicsW(L"Games", &taskIdx);
@@ -308,9 +328,24 @@ void ToggleCaptureMode() {
         ComPtr<IDXGIAdapter> adapter;
         g_st.device.As(&dxgiDevice);
         if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
-            InitDesktopCapture(adapter.Get());
+            InitDesktopCapture(adapter.Get(), g_st.outputIndex);
         }
     }
+}
+
+void CycleMonitor() {
+    if (!g_st.device) return;
+    ComPtr<IDXGIDevice> dxgiDevice;
+    ComPtr<IDXGIAdapter> adapter;
+    g_st.device.As(&dxgiDevice);
+    if (SUCCEEDED(dxgiDevice->GetAdapter(&adapter))) {
+        g_st.useCapture = true;
+        InitDesktopCapture(adapter.Get(), g_st.outputIndex + 1);
+    }
+}
+
+void ToggleFilterMode() {
+    g_st.pixelMode = !g_st.pixelMode;
 }
 
 void CycleSharpness() {
@@ -327,7 +362,9 @@ void CycleZoom() {
 }
 
 bool IsUsingCapture() { return g_st.useCapture && g_st.capSrv != nullptr; }
-bool IsShaderReady() { return g_st.shaderReady; }
+bool IsPixelMode() { return g_st.pixelMode; }
+UINT GetMonitorIndex() { return g_st.outputIndex + 1; }
+UINT GetMonitorCount() { return g_st.outputCount; }
 float GetSharpness() { return g_st.sharpness; }
 float GetZoom() { return g_st.zoom; }
 
@@ -343,6 +380,7 @@ void ResizeCompositor(uint32_t width, uint32_t height) {
 }
 
 void RenderAndPresentFrame(float elapsedSec) {
+    UNREFERENCED_PARAMETER(elapsedSec);
     if (!g_st.swapchain || !g_st.rtv) return;
     if (g_st.frameWaitable) {
         WaitForSingleObjectEx(g_st.frameWaitable, 100, TRUE);
@@ -353,14 +391,8 @@ void RenderAndPresentFrame(float elapsedSec) {
     ID3D11RenderTargetView* rtv = g_st.rtv.Get();
     g_st.context->OMSetRenderTargets(1, &rtv, nullptr);
 
-    D3D11_VIEWPORT vp{};
-    vp.Width = static_cast<float>(g_st.outW);
-    vp.Height = static_cast<float>(g_st.outH);
-    vp.MaxDepth = 1.0f;
-    g_st.context->RSSetViewports(1, &vp);
-
-    const float pulse = 0.08f + 0.06f * sinf(elapsedSec * 2.0f);
-    const float bg[4] = { 0.08f, 0.14f + pulse, 0.28f + pulse, 1.0f };
+    // Fundo escuro para bordas letterbox ao preservar proporção
+    const float bg[4] = { 0.04f, 0.05f, 0.08f, 1.0f };
     g_st.context->ClearRenderTargetView(rtv, bg);
 
     ID3D11ShaderResourceView* srv = (g_st.useCapture && g_st.capSrv) ? g_st.capSrv.Get() : g_st.testSrv.Get();
@@ -370,9 +402,27 @@ void RenderAndPresentFrame(float elapsedSec) {
     if (g_st.shaderReady && srv && srcW > 0.0f && srcH > 0.0f) {
         const float uvScale = 1.0f / g_st.zoom;
         const float uvOffset = (1.0f - uvScale) * 0.5f;
+
+        // Viewport preservando proporção (Fit / Letterbox)
+        const float outW = static_cast<float>(g_st.outW);
+        const float outH = static_cast<float>(g_st.outH);
+        const float cropW = srcW * uvScale;
+        const float cropH = srcH * uvScale;
+        const float sx = outW / cropW;
+        const float sy = outH / cropH;
+        const float fit = (sx < sy) ? sx : sy;
+
+        D3D11_VIEWPORT vp{};
+        vp.Width = cropW * fit;
+        vp.Height = cropH * fit;
+        vp.TopLeftX = (outW - vp.Width) * 0.5f;
+        vp.TopLeftY = (outH - vp.Height) * 0.5f;
+        vp.MaxDepth = 1.0f;
+        g_st.context->RSSetViewports(1, &vp);
+
         ScaleConstants cb{
             { 1.0f / srcW, 1.0f / srcH },
-            g_st.sharpness,
+            g_st.pixelMode ? 0.0f : g_st.sharpness,
             0.0f,
             { uvOffset, uvOffset },
             { uvScale, uvScale }
@@ -387,7 +437,7 @@ void RenderAndPresentFrame(float elapsedSec) {
         ID3D11Buffer* cbs[1] = { g_st.constBuf.Get() };
         g_st.context->PSSetConstantBuffers(0, 1, cbs);
         g_st.context->PSSetShaderResources(0, 1, &srv);
-        ID3D11SamplerState* samp = g_st.samplerLinear.Get();
+        ID3D11SamplerState* samp = g_st.pixelMode ? g_st.samplerPoint.Get() : g_st.samplerLinear.Get();
         g_st.context->PSSetSamplers(0, 1, &samp);
         g_st.context->Draw(3, 0);
 
