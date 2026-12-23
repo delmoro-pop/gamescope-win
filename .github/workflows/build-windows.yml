@@ -1,5 +1,5 @@
 # .github/workflows/build-windows.yml
-# Compila winscope.exe e winscope-launcher.exe (com suporte a gamepad) na nuvem.
+# Compila winscope.exe, winscope-launcher.exe e winscope-cube.exe na nuvem.
 
 name: Build Windows (Low-End)
 
@@ -28,7 +28,7 @@ jobs:
       - name: Configurar CMake (Ninja)
         run: cmake -S win -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Compilar winscope.exe e launcher
+      - name: Compilar executáveis Windows
         run: cmake --build build-win --config Release
 
       - name: Publicar executáveis e shader para download
@@ -38,5 +38,6 @@ jobs:
           path: |
             build-win/winscope.exe
             build-win/winscope-launcher.exe
+            build-win/winscope-cube.exe
             build-win/upscale.hlsl
           if-no-files-found: error
