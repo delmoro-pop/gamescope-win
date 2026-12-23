@@ -3,6 +3,7 @@ project(winscope LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 if(NOT WIN32)
   message(FATAL_ERROR "Este target é exclusivo para Windows 10/11 (x64).")
@@ -30,7 +31,6 @@ target_compile_definitions(winscope PRIVATE
 if(MSVC)
   target_compile_options(winscope PRIVATE
     /utf-8 /O2 /Oi /Ot /GL /arch:SSE2 /W4 /EHsc
-    $<$<CONFIG:Release>:/MT>
   )
   target_link_options(winscope PRIVATE /LTCG /SUBSYSTEM:WINDOWS)
 else()
@@ -72,7 +72,6 @@ target_compile_definitions(winscope-launcher PRIVATE
 if(MSVC)
   target_compile_options(winscope-launcher PRIVATE
     /utf-8 /O2 /Oi /Ot /GL /arch:SSE2 /W4 /EHsc
-    $<$<CONFIG:Release>:/MT>
   )
   target_link_options(winscope-launcher PRIVATE /LTCG /SUBSYSTEM:WINDOWS)
 else()
