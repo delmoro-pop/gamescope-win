@@ -29,7 +29,7 @@ target_compile_definitions(winscope PRIVATE
 # Otimizações leves e binário compacto para hardware de entrada
 if(MSVC)
   target_compile_options(winscope PRIVATE
-    /O2 /Oi /Ot /GL /arch:SSE2 /W4 /EHsc
+    /utf-8 /O2 /Oi /Ot /GL /arch:SSE2 /W4 /EHsc
     $<$<CONFIG:Release>:/MT>
   )
   target_link_options(winscope PRIVATE /LTCG /SUBSYSTEM:WINDOWS)
